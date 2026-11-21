@@ -36,6 +36,13 @@ const HEAP_BASE: u64 = 0x2_0000_0000;
 const HEAP_SIZE: u64 = 0x800_0000; // 128 MiB
 const STUB_BASE: u64 = 0x1_8000_0000;
 
+/// Implementations ("IMPs") made at run time for methods of system classes
+/// that the app asks for through the runtime API (method swizzling). Each is
+/// `svc #(DYN_IMP_BASE_ID + k); ret`.
+const DYN_IMP_BASE_ID: u32 = 0x8000;
+const DYN_STUB_BASE: u64 = 0x1_8100_0000;
+const DYN_STUB_COUNT: u32 = 4096;
+
 /// `svc` immediate used by the return trap. Everything below this is a stub.
 const TRAP_SVC: u32 = 0xffff;
 /// Instruction budget for one `run` slice, and how many slices a single call
@@ -204,30 +211,6 @@ enum Kind {
     ObjcCopyStruct,
     DyldImageHeader,
     Gl,
-    Dlsym,
-    ObjcStoreWeak,
-    NsTemporaryDirectory,
-    Snprintf,
-    Strnlen,
-    CfStringCreate,
-    CfDictionaryCreate,
-    Socketpair,
-    MathF64,
-    Stdio,
-    Strstr,
-    MemsetPattern16,
-    CgRect,
-    Strcasecmp,
-    MathF32,
-    Printf,
-    Puts,
-    StdStringInit,
-    StdStringAssign,
-    StdStringAssignChar,
-    StdStringCopy,
-    StdStringCompare,
-    Vsnprintf,
-    SecItemNotFound,
     /// Not implemented: logs the first call and returns 0.
     Unknown,
 }
@@ -247,49 +230,13 @@ fn classify(name: &str) -> Kind {
         "_strncmp" => Kind::Strncmp,
         "___stack_chk_fail" => Kind::StackChkFail,
         "_abort" | "_exit" | "__exit" => Kind::Abort,
-        "___cxa_atexit" | "_atexit" | "_pthread_mutex_init" | "_pthread_mutex_lock"
+        "___cxa_atexit" | "_atexit" | "_dlsym" | "_pthread_mutex_init" | "_pthread_mutex_lock"
         | "_pthread_mutex_unlock" | "_pthread_mutex_destroy" | "_pthread_mutex_trylock"
         | "_pthread_mutexattr_init" | "_pthread_mutexattr_settype"
         | "_pthread_mutexattr_destroy" | "_pthread_cond_init" | "_pthread_cond_destroy"
         | "_pthread_cond_signal" | "_pthread_cond_broadcast" | "_OSSpinLockLock"
         | "_OSSpinLockUnlock" | "_pthread_rwlock_init" | "_pthread_rwlock_rdlock"
         | "_pthread_rwlock_wrlock" | "_pthread_rwlock_unlock" => Kind::ReturnZero,
-        "_dlsym" => Kind::Dlsym,
-        "_objc_storeWeak" => Kind::ObjcStoreWeak,
-        "_NSTemporaryDirectory" => Kind::NsTemporaryDirectory,
-        "_snprintf" => Kind::Snprintf,
-        "_strnlen" => Kind::Strnlen,
-        "_CFStringCreateWithCString" => Kind::CfStringCreate,
-        "_CFDictionaryCreate" => Kind::CfDictionaryCreate,
-        "_socketpair" => Kind::Socketpair,
-        "_pow" | "_sin" | "_cos" | "_tan" | "_atan" | "_atan2" | "_sqrt" | "_exp" | "_log" | "_log10"
-        | "_floor" | "_ceil" | "_fmod" | "_asin" | "_acos" => Kind::MathF64,
-        "_powf" | "_sinf" | "_cosf" | "_tanf" | "_atanf" | "_atan2f" | "_sqrtf" | "_expf" | "_logf"
-        | "_floorf" | "_ceilf" | "_fmodf" | "_asinf" | "_acosf" => Kind::MathF32,
-        "_fopen" | "_open" | "_fclose" | "_close" | "_fread" | "_read" | "_fwrite" | "_write" | "_fseek"
-        | "_lseek" | "_ftell" | "_rewind" | "_feof" | "_ferror" | "_fflush" | "_fgets" | "_fgetc" | "_fileno"
-        | "_fstat" | "_stat" | "_access" | "_mmap" => Kind::Stdio,
-        "_strstr" => Kind::Strstr,
-        "_memset_pattern16" => Kind::MemsetPattern16,
-        "_strcasecmp" | "_strncasecmp" => Kind::Strcasecmp,
-        // Objects of CoreGraphics that the app only passes around. Drawing into a
-        // bitmap context is not done yet (the calls return 0 and change nothing),
-        // but the app crashes if creating the context fails.
-        "_CGColorSpaceCreateDeviceRGB" | "_CGBitmapContextCreate" | "_CGBitmapContextCreateImage"
-        | "_CGColorCreate" | "_CGGradientCreateWithColorComponents" | "_CGGradientCreateWithColors"
-        | "_CGPathCreateMutable" => Kind::NewHandle,
-        "_CGRectGetMinX" | "_CGRectGetMinY" | "_CGRectGetMaxX" | "_CGRectGetMaxY" | "_CGRectGetMidX"
-        | "_CGRectGetMidY" | "_CGRectGetWidth" | "_CGRectGetHeight" => Kind::CgRect,
-        "_CGColorSpaceRelease" => Kind::ReturnZero,
-        "_printf" => Kind::Printf,
-        "_puts" => Kind::Puts,
-        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6__initEPKcm" => Kind::StdStringInit,
-        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6assignEPKc" => Kind::StdStringAssign,
-        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEaSEc" => Kind::StdStringAssignChar,
-        "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEEC1ERKS5_" => Kind::StdStringCopy,
-        "__ZNKSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE7compareEPKc" => Kind::StdStringCompare,
-        "_vsnprintf" => Kind::Vsnprintf,
-        "_SecItemCopyMatching" => Kind::SecItemNotFound,
         "_strncpy" | "___strncpy_chk" => Kind::Strncpy,
         "_strcpy" | "___strcpy_chk" => Kind::Strcpy,
         "_strcat" | "___strcat_chk" => Kind::Strcat,
@@ -338,7 +285,7 @@ fn classify(name: &str) -> Kind {
         | "_SCNetworkReachabilitySetDispatchQueue" => Kind::ReturnOne,
         "__Block_object_assign" => Kind::BlockObjectAssign,
         "_CFRetain" => Kind::ReturnX0,
-        "_Block_copy" | "_objc_retainBlock" => Kind::BlockCopy,
+        "_Block_copy" => Kind::BlockCopy,
         "_Block_release" | "_CFRelease" => Kind::Free,
         "_objc_sync_enter" | "_objc_sync_exit" | "___cxa_guard_abort" | "__Block_object_dispose" => Kind::ReturnZero,
         "_dispatch_async" | "_dispatch_barrier_async" => Kind::DispatchAsync,
@@ -370,12 +317,6 @@ fn classify(name: &str) -> Kind {
         | "_objc_retainAutoreleaseReturnValue"
         | "_objc_unsafeClaimAutoreleasedReturnValue"
         | "_objc_claimAutoreleasedReturnValue"
-        // libc++ constructors/destructors return `this` on arm64; the app only
-        // needs them not to crash while their state is not modelled.
-        | "__ZNSt3__16localeC1Ev"
-        | "__ZNSt3__16localeC1ERKS0_"
-        | "__ZNSt3__16localeD1Ev"
-        | "__ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEED1Ev"
         | "_sel_getName" => Kind::ReturnX0,
         "_objc_release" => Kind::Free,
         "_objc_storeStrong" => Kind::ObjcStoreStrong,
@@ -572,9 +513,6 @@ struct Objc {
     /// (owning class, selector) -> `Method` handle, and back.
     method_handles: HashMap<(u64, String), u64>,
     handle_info: HashMap<u64, (u64, String)>,
-    /// The app swizzled a system method: (class, selector now holding a null
-    /// implementation) -> the selector of the system implementation it stands for.
-    sys_alias: HashMap<(u64, String), String>,
 }
 
 impl Objc {
@@ -745,6 +683,22 @@ impl Objc {
         }
     }
 
+    /// Is `start` a system class, or does it inherit from one?
+    fn has_system_ancestor(&self, start: u64) -> bool {
+        let mut c = start;
+        for _ in 0..64 {
+            let Some(info) = self.classes.get(&c) else { return false };
+            if info.is_hle {
+                return true;
+            }
+            if info.superclass == 0 || info.superclass == c {
+                return false;
+            }
+            c = info.superclass;
+        }
+        false
+    }
+
     /// The class that implements `sel` for `start` and the implementation.
     fn find_owner(&self, start: u64, sel: &str) -> Option<(u64, u64)> {
         let mut c = start;
@@ -799,23 +753,6 @@ impl Objc {
         } else {
             None
         }
-    }
-
-    /// The system selector behind a swizzled method whose original implementation
-    /// we do not have (see `sys_alias`).
-    fn sys_alias_of(&self, start: u64, sel: &str) -> Option<String> {
-        let mut c = start;
-        for _ in 0..64 {
-            if let Some(a) = self.sys_alias.get(&(c, sel.to_string())) {
-                return Some(a.clone());
-            }
-            let info = self.classes.get(&c)?;
-            if info.superclass == 0 || info.superclass == c {
-                return None;
-            }
-            c = info.superclass;
-        }
-        None
     }
 
     /// Method lookup along the superclass chain. Only finds methods the app
@@ -976,17 +913,6 @@ fn fnv_hash(s: &str) -> u64 {
 
 /// All "high-level emulation" state: the imported functions and their
 /// bookkeeping.
-/// An open C stdio file (`FILE *`) or file descriptor.
-struct CFile {
-    path: String,
-    /// Contents of a file opened for reading (a file opened for writing lives
-    /// in `Hle::overlay` instead).
-    data: Vec<u8>,
-    pos: usize,
-    writable: bool,
-    fd: u64,
-}
-
 struct Hle<'a> {
     names: Vec<String>,
     kinds: Vec<Kind>,
@@ -1004,8 +930,6 @@ struct Hle<'a> {
     exe_name: String,
     exe_path_ptr: u64,
     seen_logs: HashSet<String>,
-    /// String-valued Info.plist entries.
-    info_plist: HashMap<String, String>,
     fs: &'a Fs,
     window: &'a mut Window,
     options: &'a Options,
@@ -1016,14 +940,12 @@ struct Hle<'a> {
     gl_err_logged: u32,
     gl_strings: HashMap<u32, u64>,
     unpack_align: i32,
+    /// Selector names of the run-time IMP stubs, by index.
+    dyn_imps: Vec<String>,
     /// Real guest path of the app bundle in the emulated file system.
     bundle_guest: String,
     /// Files the app wrote this session.
     overlay: HashMap<String, Vec<u8>>,
-    /// Open stdio files by `FILE *`, and file descriptor -> `FILE *`.
-    cfiles: HashMap<u64, CFile>,
-    cfds: HashMap<u64, u64>,
-    next_fd: u64,
     /// Generic UIKit properties: (object, name) -> [X2, D0, D1, D2, D3].
     props: HashMap<(u64, String), [u64; 5]>,
     visible_windows: Vec<u64>,
@@ -1098,14 +1020,6 @@ impl<'a> Hle<'a> {
             cpu.set_reg(0, 0);
             return Flow::Continue;
         };
-        // Selector trace for crash reports (shown next to the imported calls).
-        {
-            let traced = self.class_name(cls);
-            if self.recent.len() >= 80 {
-                self.recent.pop_front();
-            }
-            self.recent.push_back(format!("  msg [{traced} {sel}] recv={recv:#x}"));
-        }
         let recv_is_class = self.objc.classes.get(&recv).map_or(false, |c| !c.is_meta);
         // First message to a class: run +initialize (superclass first), then
         // send this message again.
@@ -1115,21 +1029,9 @@ impl<'a> Hle<'a> {
                 return Flow::CallGuest { pc: imp, args: vec![c, s], result: 0, retry_at: Some(stub_addr) };
             }
         }
-        if let Some(imp) = self.objc.find(start.unwrap_or(cls), &sel) {
-            if imp != 0 {
-                // Tail call: the method returns straight to our caller.
-                cpu.set_pc(imp);
-                return Flow::Continue;
-            }
-            // A swizzled method whose original is a system method: run our
-            // implementation of that one (or answer nil if there is none).
-            if let Some(orig) = self.objc.sys_alias_of(start.unwrap_or(cls), &sel) {
-                if self.hle_message(cpu, mem, recv, cls, &orig, lr) {
-                    return Flow::Continue;
-                }
-                self.log_once(format!("system original -[{} {orig}] of swizzled {sel} is not implemented", self.class_name(cls)));
-            }
-            cpu.set_reg(0, 0);
+        if let Some(imp) = self.objc.find(start.unwrap_or(cls), &sel).filter(|&i| i != 0) {
+            // Tail call: the method returns straight to our caller.
+            cpu.set_pc(imp);
             return Flow::Continue;
         }
         if self.hle_message(cpu, mem, recv, cls, &sel, lr) {
@@ -1723,16 +1625,15 @@ impl<'a> Hle<'a> {
                 let o = self.new_obj(mem, "NSMutableString", Obj::Str(s));
                 ret!(o)
             }
-            ("NSString", false, "stringByAppendingFormat:") => {
-                // Variadic arguments are on the stack, like stringWithFormat:.
-                let fmt = self.str_of(mem, a2).unwrap_or_default();
-                let tail = self.ns_format(mem, &fmt, sp);
-                let s = self.str_of(mem, recv).unwrap_or_default() + &tail;
+            ("NSString", false, "stringByAppendingString:") => {
+                let s = self.str_of(mem, recv).unwrap_or_default() + &self.str_of(mem, a2).unwrap_or_default();
                 let o = self.new_string(mem, &s);
                 ret!(o)
             }
-            ("NSString", false, "stringByAppendingString:") => {
-                let s = self.str_of(mem, recv).unwrap_or_default() + &self.str_of(mem, a2).unwrap_or_default();
+            ("NSString", false, "stringByAppendingFormat:") => {
+                let fmt = self.str_of(mem, a2).unwrap_or_default();
+                let tail = self.ns_format(mem, &fmt, sp);
+                let s = self.str_of(mem, recv).unwrap_or_default() + &tail;
                 let o = self.new_string(mem, &s);
                 ret!(o)
             }
@@ -1972,6 +1873,13 @@ impl<'a> Hle<'a> {
                 let arr = self.new_obj(mem, &c, Obj::Array(items));
                 ret!(arr)
             }
+            ("NSArray", true, "arrayWithObjects:count:") => {
+                let c = self.class_name(recv);
+                let n = (a3 as usize).min(100_000);
+                let items: Vec<u64> = (0..n as u64).map(|i| mem.read_u64(a2 + i * 8).unwrap_or(0)).collect();
+                let o = self.new_obj(mem, &c, Obj::Array(items));
+                ret!(o)
+            }
             ("NSArray", true, "arrayWithArray:") => {
                 let c = self.class_name(recv);
                 let items = match self.objs.get(&a2) {
@@ -1980,52 +1888,6 @@ impl<'a> Hle<'a> {
                 };
                 let o = self.new_obj(mem, &c, Obj::Array(items));
                 ret!(o)
-            }
-            ("NSArray", false, "countByEnumeratingWithState:objects:count:") => {
-                // for-in loops. a2 = NSFastEnumerationState { state, itemsPtr,
-                // mutationsPtr, extra[5] }, a3 = caller's buffer, a4 = its length.
-                let items = match self.objs.get(&recv) {
-                    Some(Obj::Array(v)) => v.clone(),
-                    _ => Vec::new(),
-                };
-                let start = mem.read_u64(a2).unwrap_or(0) as usize;
-                let n = items.len().saturating_sub(start).min(a4 as usize);
-                for i in 0..n {
-                    mem.write_u64(a3.wrapping_add(i as u64 * 8), items[start + i]);
-                }
-                mem.write_u64(a2, (start + n) as u64);
-                mem.write_u64(a2.wrapping_add(8), a3);
-                mem.write_u64(a2.wrapping_add(16), a2.wrapping_add(24));
-                ret!(n as u64)
-            }
-            ("NSDictionary", false, "countByEnumeratingWithState:objects:count:") => {
-                // Dictionaries are enumerated by key.
-                let keys: Vec<u64> = match self.objs.get(&recv) {
-                    Some(Obj::Dict(v)) => v.iter().map(|(k, _)| *k).collect(),
-                    _ => Vec::new(),
-                };
-                let start = mem.read_u64(a2).unwrap_or(0) as usize;
-                let n = keys.len().saturating_sub(start).min(a4 as usize);
-                for i in 0..n {
-                    mem.write_u64(a3.wrapping_add(i as u64 * 8), keys[start + i]);
-                }
-                mem.write_u64(a2, (start + n) as u64);
-                mem.write_u64(a2.wrapping_add(8), a3);
-                mem.write_u64(a2.wrapping_add(16), a2.wrapping_add(24));
-                ret!(n as u64)
-            }
-            ("NSArray", false, "initWithObjects:") => {
-                // object1, object2, ..., nil (variadic arguments are on the stack)
-                let mut items = Vec::new();
-                let mut o = a2;
-                let mut slot = 0u64;
-                while o != 0 && slot < 4000 {
-                    items.push(o);
-                    o = mem.read_u64(sp.wrapping_add(slot * 8)).unwrap_or(0);
-                    slot += 1;
-                }
-                self.objs.insert(recv, Obj::Array(items));
-                ret!(recv)
             }
             ("NSArray", false, "initWithCapacity:") | ("NSArray", false, "init") => ret!(recv),
             ("NSArray", false, "count") => {
@@ -2158,6 +2020,33 @@ impl<'a> Hle<'a> {
                 let o = self.new_obj(mem, &c, Obj::Dict(pairs));
                 ret!(o)
             }
+            ("NSDictionary", true, "dictionaryWithObjects:forKeys:count:") => {
+                let c = self.class_name(recv);
+                let n = (a4 as usize).min(100_000);
+                let d = self.new_obj(mem, &c, Obj::Dict(Vec::new()));
+                for i in 0..n as u64 {
+                    let o = mem.read_u64(a2 + i * 8).unwrap_or(0);
+                    let k = mem.read_u64(a3 + i * 8).unwrap_or(0);
+                    self.dict_set(mem, d, k, o);
+                }
+                ret!(d)
+            }
+            ("NSDictionary", true, "dictionaryWithObjects:forKeys:") => {
+                let c = self.class_name(recv);
+                let objs = match self.objs.get(&a2) {
+                    Some(Obj::Array(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                let keys = match self.objs.get(&a3) {
+                    Some(Obj::Array(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                let d = self.new_obj(mem, &c, Obj::Dict(Vec::new()));
+                for (o, k) in objs.into_iter().zip(keys) {
+                    self.dict_set(mem, d, k, o);
+                }
+                ret!(d)
+            }
             ("NSDictionary", true, "dictionaryWithObjectsAndKeys:") => {
                 // object1, key1, object2, key2, ..., nil
                 let c = self.class_name(recv);
@@ -2177,60 +2066,6 @@ impl<'a> Hle<'a> {
                     self.dict_set(mem, d, k, v);
                 }
                 ret!(d)
-            }
-            ("NSDictionary", true, "dictionaryWithObjects:forKeys:count:") => {
-                // x2 = id objects[], x3 = id keys[], x4 = count
-                let c = self.class_name(recv);
-                let d = self.new_obj(mem, &c, Obj::Dict(Vec::new()));
-                for i in 0..a4.min(4096) {
-                    let obj = mem.read_u64(a2.wrapping_add(i * 8)).unwrap_or(0);
-                    let key = mem.read_u64(a3.wrapping_add(i * 8)).unwrap_or(0);
-                    if key != 0 {
-                        self.dict_set(mem, d, key, obj);
-                    }
-                }
-                ret!(d)
-            }
-            ("NSDictionary", true, "dictionaryWithObjects:forKeys:") => {
-                // x2 = NSArray of objects, x3 = NSArray of keys
-                let c = self.class_name(recv);
-                let objs = match self.objs.get(&a2) {
-                    Some(Obj::Array(v)) => v.clone(),
-                    _ => Vec::new(),
-                };
-                let keys = match self.objs.get(&a3) {
-                    Some(Obj::Array(v)) => v.clone(),
-                    _ => Vec::new(),
-                };
-                let d = self.new_obj(mem, &c, Obj::Dict(Vec::new()));
-                for (k, o) in keys.iter().zip(objs.iter()) {
-                    self.dict_set(mem, d, *k, *o);
-                }
-                ret!(d)
-            }
-            ("NSDictionary", false, "initWithObjects:forKeys:") => {
-                let objs = match self.objs.get(&a2) {
-                    Some(Obj::Array(v)) => v.clone(),
-                    _ => Vec::new(),
-                };
-                let keys = match self.objs.get(&a3) {
-                    Some(Obj::Array(v)) => v.clone(),
-                    _ => Vec::new(),
-                };
-                for (k, o) in keys.iter().zip(objs.iter()) {
-                    self.dict_set(mem, recv, *k, *o);
-                }
-                ret!(recv)
-            }
-            ("NSDictionary", false, "initWithObjects:forKeys:count:") => {
-                for i in 0..a4.min(4096) {
-                    let obj = mem.read_u64(a2.wrapping_add(i * 8)).unwrap_or(0);
-                    let key = mem.read_u64(a3.wrapping_add(i * 8)).unwrap_or(0);
-                    if key != 0 {
-                        self.dict_set(mem, recv, key, obj);
-                    }
-                }
-                ret!(recv)
             }
             ("NSDictionary", false, "initWithCapacity:") | ("NSDictionary", false, "init") => ret!(recv),
             ("NSDictionary", false, "count") => {
@@ -2404,16 +2239,6 @@ impl<'a> Hle<'a> {
             }
             ("NSBundle", false, "infoDictionary") => {
                 let o = self.singleton(mem, "InfoDictionary", "NSDictionary", Obj::Dict(Vec::new()));
-                let empty = matches!(self.objs.get(&o), Some(Obj::Dict(v)) if v.is_empty());
-                if empty {
-                    let entries: Vec<(String, String)> =
-                        self.info_plist.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                    for (k, v) in entries {
-                        let ks = self.new_string(mem, &k);
-                        let vs = self.new_string(mem, &v);
-                        self.dict_set(mem, o, ks, vs);
-                    }
-                }
                 ret!(o)
             }
             ("NSBundle", false, "objectForInfoDictionaryKey:") => {
@@ -2421,10 +2246,9 @@ impl<'a> Hle<'a> {
                 let v = match key.as_str() {
                     "CFBundleIdentifier" => self.bundle_id.clone(),
                     "CFBundleName" | "CFBundleDisplayName" | "CFBundleExecutable" => self.exe_name.clone(),
-                    _ => self.info_plist.get(&key).cloned().unwrap_or_default(),
+                    _ => String::new(),
                 };
                 if v.is_empty() {
-                    self.log_once(format!("Info.plist has no string value for {key}"));
                     ret!(0)
                 }
                 let o = self.new_string(mem, &v);
@@ -2728,32 +2552,6 @@ impl<'a> Hle<'a> {
             // ----- UIKit: windows, controllers, views -----
             ("UIApplication", true, "sharedApplication") => {
                 let o = self.singleton(mem, "UIApplication", "UIApplication", Obj::Plain);
-                ret!(o)
-            }
-            ("UIApplication", false, "windows") => {
-                let w = self.prop(recv, "keyWindow");
-                let items = if w != 0 { vec![w] } else { Vec::new() };
-                let o = self.new_obj(mem, "NSArray", Obj::Array(items));
-                ret!(o)
-            }
-            ("UIWindow", false, "screen") => {
-                let o = self.singleton(mem, "UIScreen", "UIScreen", Obj::Plain);
-                ret!(o)
-            }
-            ("NSError", true, "errorWithDomain:code:userInfo:") => {
-                let o = self.new_obj(mem, "NSError", Obj::Plain);
-                ret!(o)
-            }
-            ("NSUUID", false, "UUIDString") => {
-                let o = self.new_string(mem, "E621E1F8-C36C-495A-93FC-0C247A3E6E5F");
-                ret!(o)
-            }
-            ("NSUUID", true, "UUID") => {
-                let o = self.new_obj(mem, "NSUUID", Obj::Plain);
-                ret!(o)
-            }
-            ("NSCharacterSet", true, "characterSetWithCharactersInString:") => {
-                let o = self.new_obj(mem, "NSCharacterSet", Obj::Plain);
                 ret!(o)
             }
             ("UIApplication", false, "applicationState") => ret!(0),
@@ -3401,6 +3199,64 @@ impl<'a> Hle<'a> {
         }
     }
 
+    // ----- run-time implementations of system-class methods -----
+
+    /// An IMP for the built-in behaviour of selector `sel`, so that code that
+    /// swizzles a system method gets something it can call.
+    fn make_hle_imp(&mut self, mem: &mut Mem64, sel: &str) -> u64 {
+        let k = self.dyn_imps.len() as u32;
+        if k >= DYN_STUB_COUNT {
+            return 0;
+        }
+        let addr = DYN_STUB_BASE + k as u64 * 8;
+        let svc = 0xD400_0001u32 | ((DYN_IMP_BASE_ID + k) << 5);
+        mem.write_slice(addr, &svc.to_le_bytes());
+        mem.write_slice(addr + 4, &0xD65F_03C0u32.to_le_bytes());
+        self.dyn_imps.push(sel.to_string());
+        addr
+    }
+
+    /// `class_getInstanceMethod` for a method nobody in the app defines. If the
+    /// class is (or inherits from) a system class, the method is assumed to
+    /// exist there, and gets a real IMP.
+    fn hle_method_handle(&mut self, mem: &mut Mem64, start: u64, sel: &str) -> u64 {
+        if sel.is_empty() || !self.objc.has_system_ancestor(start) {
+            return 0;
+        }
+        let imp = self.make_hle_imp(mem, sel);
+        if imp == 0 {
+            return 0;
+        }
+        if let Some(c) = self.objc.classes.get_mut(&start) {
+            c.methods.insert(sel.to_string(), imp);
+        }
+        self.objc.method_handle(mem, &mut self.heap, start, sel)
+    }
+
+    /// A call of one of those IMPs: do what the built-in method would.
+    fn handle_dyn_imp(&mut self, cpu: &mut Cpu64, mem: &mut Mem64, k: u32) -> Flow {
+        let Some(sel) = self.dyn_imps.get(k as usize).cloned() else {
+            return Flow::Done(format!("svc #{} does not match any stub", DYN_IMP_BASE_ID + k));
+        };
+        self.calls += 1;
+        self.total_calls += 1;
+        let recv = cpu.reg(0);
+        let lr = cpu.lr();
+        if recv != 0 {
+            if let Some(cls) = self.objc.class_of(mem, recv) {
+                if self.hle_message(cpu, mem, recv, cls, &sel, lr) {
+                    return Flow::Continue;
+                }
+                let stub = DYN_STUB_BASE + k as u64 * 8;
+                if let Some(flow) = self.nsobject_builtin(cpu, mem, recv, cls, &sel, stub, lr) {
+                    return flow;
+                }
+            }
+        }
+        cpu.set_reg(0, 0);
+        Flow::Continue
+    }
+
     // ----- files -----
 
     /// Our fake guest-visible path -> a path in the emulated file system.
@@ -3565,303 +3421,10 @@ impl<'a> Hle<'a> {
         self.schedule(due, repeat, Action::Send { target, sel, args: vec![t] }, t);
     }
 
-    fn cfile_key(&self, h: u64) -> Option<u64> {
-        if self.cfiles.contains_key(&h) {
-            Some(h)
-        } else {
-            self.cfds.get(&h).copied()
-        }
-    }
-
-    fn cfile_len(&self, key: u64) -> usize {
-        match self.cfiles.get(&key) {
-            Some(f) if f.writable => self.overlay.get(&f.path).map_or(0, |d| d.len()),
-            Some(f) => f.data.len(),
-            None => 0,
-        }
-    }
-
-    /// Read up to `max` bytes at the file position and advance it.
-    fn cfile_read(&mut self, key: u64, max: usize) -> Vec<u8> {
-        let Some(f) = self.cfiles.get_mut(&key) else { return Vec::new() };
-        let src: &[u8] = if f.writable {
-            match self.overlay.get(&f.path) {
-                Some(d) => d.as_slice(),
-                None => &[],
-            }
-        } else {
-            f.data.as_slice()
-        };
-        let end = f.pos.saturating_add(max).min(src.len());
-        let start = f.pos.min(end);
-        let out = src[start..end].to_vec();
-        f.pos = end;
-        out
-    }
-
-    fn cfile_write(&mut self, key: u64, bytes: &[u8]) {
-        let Some(f) = self.cfiles.get_mut(&key) else { return };
-        if !f.writable {
-            return;
-        }
-        let buf = self.overlay.entry(f.path.clone()).or_default();
-        if f.pos > buf.len() {
-            buf.resize(f.pos, 0);
-        }
-        let end = f.pos + bytes.len();
-        if end > buf.len() {
-            buf.resize(end, 0);
-        }
-        buf[f.pos..end].copy_from_slice(bytes);
-        f.pos = end;
-    }
-
-    /// C stdio and POSIX file calls, served from the emulated file system
-    /// (the app bundle and its sandbox); written files stay in memory.
-    fn stdio_call(&mut self, cpu: &mut Cpu64, mem: &mut Mem64, name: &str) {
-        let (x0, x1, x2, x3, x4) = (cpu.reg(0), cpu.reg(1), cpu.reg(2), cpu.reg(3), cpu.reg(4));
-        let err: u64 = u64::MAX; // -1
-        match name {
-            "_fopen" | "_open" => {
-                let path = Objc::cstr(mem, x0).unwrap_or_default();
-                let is_fopen = name == "_fopen";
-                let (writable, append, truncate, create) = if is_fopen {
-                    let m = Objc::cstr(mem, x1).unwrap_or_default();
-                    let w = m.starts_with('w');
-                    let a = m.starts_with('a');
-                    (w || a || m.contains('+'), a, w, w || a)
-                } else {
-                    // open(path, flags): O_WRONLY 1, O_RDWR 2, O_APPEND 8, O_CREAT 0x200, O_TRUNC 0x400
-                    (x1 & 3 != 0, x1 & 8 != 0, x1 & 0x400 != 0, x1 & 0x200 != 0)
-                };
-                let fail = if is_fopen { 0 } else { err };
-                let existing = self.read_file(&path);
-                if existing.is_none() && !(writable && create) {
-                    self.log_once(format!("{name}({path:?}) failed: no such file"));
-                    cpu.set_reg(0, fail);
-                    return;
-                }
-                let mut data = existing.unwrap_or_default();
-                if truncate {
-                    data.clear();
-                }
-                let pos = if append { data.len() } else { 0 };
-                if writable {
-                    self.overlay.insert(path.clone(), data.clone());
-                }
-                let handle = self.alloc(64);
-                let fd = self.next_fd;
-                self.next_fd += 1;
-                if self.seen_logs.len() < 4000 {
-                    self.log_once(format!("{name}({path:?}) ok, {} bytes{}", data.len(), if writable { ", for writing" } else { "" }));
-                }
-                let kept = if writable { Vec::new() } else { data };
-                self.cfiles.insert(handle, CFile { path, data: kept, pos, writable, fd });
-                self.cfds.insert(fd, handle);
-                cpu.set_reg(0, if is_fopen { handle } else { fd });
-            }
-            "_fclose" | "_close" => {
-                if let Some(key) = self.cfile_key(x0) {
-                    if let Some(f) = self.cfiles.remove(&key) {
-                        self.cfds.remove(&f.fd);
-                    }
-                }
-                cpu.set_reg(0, 0);
-            }
-            "_fread" | "_read" => {
-                let is_fread = name == "_fread";
-                let (buf, total, size, handle) = if is_fread {
-                    (x0, x1.saturating_mul(x2).min(1 << 28) as usize, x1 as usize, x3)
-                } else {
-                    (x1, x2.min(1 << 28) as usize, 1usize, x0)
-                };
-                let Some(key) = self.cfile_key(handle) else {
-                    cpu.set_reg(0, if is_fread { 0 } else { err });
-                    return;
-                };
-                let bytes = self.cfile_read(key, total);
-                mem.write_slice(buf, &bytes);
-                let ret = if is_fread {
-                    if size == 0 {
-                        0
-                    } else {
-                        bytes.len() / size
-                    }
-                } else {
-                    bytes.len()
-                };
-                cpu.set_reg(0, ret as u64);
-            }
-            "_fwrite" | "_write" => {
-                let (ptr, total, handle) = if name == "_fwrite" {
-                    (x0, x1.saturating_mul(x2).min(1 << 28) as usize, x3)
-                } else {
-                    (x1, x2.min(1 << 28) as usize, x0)
-                };
-                if let Some(key) = self.cfile_key(handle) {
-                    let bytes = mem.read_bytes(ptr, total).map(|b| b.to_vec()).unwrap_or_default();
-                    self.cfile_write(key, &bytes);
-                }
-                // fwrite returns the item count, write the byte count: both are x2.
-                cpu.set_reg(0, x2);
-            }
-            "_fseek" | "_lseek" => {
-                let Some(key) = self.cfile_key(x0) else {
-                    cpu.set_reg(0, err);
-                    return;
-                };
-                let len = self.cfile_len(key) as i64;
-                if let Some(f) = self.cfiles.get_mut(&key) {
-                    let base = match x2 {
-                        0 => 0,
-                        1 => f.pos as i64,
-                        _ => len,
-                    };
-                    let new = (base + x1 as i64).max(0);
-                    f.pos = new as usize;
-                    cpu.set_reg(0, if name == "_lseek" { new as u64 } else { 0 });
-                }
-            }
-            "_ftell" => {
-                let p = self.cfile_key(x0).and_then(|k| self.cfiles.get(&k)).map_or(err, |f| f.pos as u64);
-                cpu.set_reg(0, p);
-            }
-            "_rewind" => {
-                if let Some(k) = self.cfile_key(x0) {
-                    if let Some(f) = self.cfiles.get_mut(&k) {
-                        f.pos = 0;
-                    }
-                }
-            }
-            "_feof" => {
-                let r = match self.cfile_key(x0) {
-                    Some(k) => {
-                        let len = self.cfile_len(k);
-                        self.cfiles.get(&k).map_or(1, |f| (f.pos >= len) as u64)
-                    }
-                    None => 1,
-                };
-                cpu.set_reg(0, r);
-            }
-            "_ferror" | "_fflush" => cpu.set_reg(0, 0),
-            "_fgets" => {
-                let Some(key) = self.cfile_key(x2) else {
-                    cpu.set_reg(0, 0);
-                    return;
-                };
-                let max = (x1 as usize).saturating_sub(1);
-                let mut out = Vec::new();
-                while out.len() < max {
-                    let b = self.cfile_read(key, 1);
-                    let Some(&c) = b.first() else { break };
-                    out.push(c);
-                    if c == b'\n' {
-                        break;
-                    }
-                }
-                if out.is_empty() {
-                    cpu.set_reg(0, 0);
-                    return;
-                }
-                out.push(0);
-                mem.write_slice(x0, &out);
-                cpu.set_reg(0, x0);
-            }
-            "_fgetc" => {
-                let b = self.cfile_key(x0).map(|k| self.cfile_read(k, 1)).unwrap_or_default();
-                cpu.set_reg(0, b.first().map_or(err, |&c| c as u64));
-            }
-            "_fileno" => {
-                let fd = self.cfile_key(x0).and_then(|k| self.cfiles.get(&k)).map_or(2, |f| f.fd);
-                cpu.set_reg(0, fd);
-            }
-            "_fstat" | "_stat" => {
-                let (exists, is_dir, size) = if name == "_fstat" {
-                    match self.cfile_key(x0) {
-                        Some(k) => (true, false, self.cfile_len(k) as u64),
-                        None => (false, false, 0),
-                    }
-                } else {
-                    let path = Objc::cstr(mem, x0).unwrap_or_default();
-                    let (e, d) = self.file_exists(&path);
-                    let size = if e && !d { self.read_file(&path).map_or(0, |v| v.len() as u64) } else { 0 };
-                    (e, d, size)
-                };
-                if !exists {
-                    cpu.set_reg(0, err);
-                    return;
-                }
-                // struct stat (arm64 Darwin, 144 bytes): st_mode at 4, st_size at 96.
-                let mut st = [0u8; 144];
-                let mode: u16 = if is_dir { 0o040755 } else { 0o100644 };
-                st[4..6].copy_from_slice(&mode.to_le_bytes());
-                st[96..104].copy_from_slice(&size.to_le_bytes());
-                mem.write_slice(x1, &st);
-                cpu.set_reg(0, 0);
-            }
-            "_mmap" => {
-                // mmap(addr, len, prot, flags, fd, offset): a copy of the file (or zeroes) in the heap.
-                let len = x1.min(1 << 28);
-                let p = self.alloc(len.max(16));
-                if let Some(key) = self.cfile_key(x4) {
-                    let all = match self.cfiles.get(&key) {
-                        Some(f) if f.writable => self.overlay.get(&f.path).cloned().unwrap_or_default(),
-                        Some(f) => f.data.clone(),
-                        None => Vec::new(),
-                    };
-                    let start = (cpu.reg(5) as usize).min(all.len());
-                    let end = (start + len as usize).min(all.len());
-                    mem.write_slice(p, &all[start..end]);
-                    cpu.set_reg(0, p);
-                } else if x3 & 0x1000 != 0 {
-                    cpu.set_reg(0, p); // MAP_ANON
-                } else {
-                    cpu.set_reg(0, err); // MAP_FAILED
-                }
-            }
-            "_access" => {
-                let path = Objc::cstr(mem, x0).unwrap_or_default();
-                let (e, _) = self.file_exists(&path);
-                cpu.set_reg(0, if e { 0 } else { err });
-            }
-            _ => cpu.set_reg(0, 0),
-        }
-    }
-
-    /// Contents of a libc++ `std::string` (Apple arm64 layout: short strings keep
-    /// their characters in bytes 0..22 and the length in byte 23; a long string
-    /// is { data pointer, length, capacity | 1 << 63 }).
-    fn std_string_read(&self, mem: &Mem64, this: u64) -> Vec<u8> {
-        let last = mem.read_bytes(this.wrapping_add(23), 1).map_or(0, |b| b[0]);
-        if last & 0x80 == 0 {
-            let n = (last as usize).min(23);
-            mem.read_bytes(this, n).map(|b| b.to_vec()).unwrap_or_default()
-        } else {
-            let p = mem.read_u64(this).unwrap_or(0);
-            let n = mem.read_u64(this.wrapping_add(8)).unwrap_or(0) as usize;
-            mem.read_bytes(p, n.min(1 << 24)).map(|b| b.to_vec()).unwrap_or_default()
-        }
-    }
-
-    /// Store `bytes` into the `std::string` at `this` (the old buffer is leaked).
-    fn std_string_write(&mut self, mem: &mut Mem64, this: u64, bytes: &[u8]) {
-        let n = bytes.len();
-        if n <= 22 {
-            let mut buf = [0u8; 24];
-            buf[..n].copy_from_slice(bytes);
-            buf[23] = n as u8;
-            mem.write_slice(this, &buf);
-        } else {
-            let cap = (n as u64 + 1 + 15) & !15;
-            let p = self.alloc(cap);
-            mem.write_slice(p, bytes); // heap memory is zeroed, so it ends in NUL
-            mem.write_u64(this, p);
-            mem.write_u64(this.wrapping_add(8), n as u64);
-            mem.write_u64(this.wrapping_add(16), cap | (1u64 << 63));
-        }
-    }
-
     fn handle(&mut self, cpu: &mut Cpu64, mem: &mut Mem64, id: u32) -> Flow {
+        if id >= DYN_IMP_BASE_ID {
+            return self.handle_dyn_imp(cpu, mem, id - DYN_IMP_BASE_ID);
+        }
         let Some(&kind) = self.kinds.get(id as usize) else {
             return Flow::Done(format!("svc #{id} does not match any stub"));
         };
@@ -3871,7 +3434,7 @@ impl<'a> Hle<'a> {
         let lr = cpu.lr();
         let stub_addr = STUB_BASE + id as u64 * 8;
         let name = &self.names[id as usize];
-        if self.recent.len() >= 80 {
+        if self.recent.len() >= 40 {
             self.recent.pop_front();
         }
         self.recent.push_back(format!("{name}  (called from {lr:#x})"));
@@ -4149,7 +3712,7 @@ impl<'a> Hle<'a> {
                 };
                 let h = match self.objc.find_owner(start, &sel) {
                     Some((owner, _)) => self.objc.method_handle(mem, &mut self.heap, owner, &sel),
-                    None => 0,
+                    None => self.hle_method_handle(mem, start, &sel),
                 };
                 cpu.set_reg(0, h);
             }
@@ -4166,7 +3729,6 @@ impl<'a> Hle<'a> {
                 let old = self.objc.set_method_imp(mem, x0, x1);
                 cpu.set_reg(0, old);
             }
-            Kind::MethodExchange if x0 == 0 || x1 == 0 => {}
             Kind::MethodExchange => {
                 let i1 = mem.read_u64(x0.wrapping_add(16)).unwrap_or(0);
                 let i2 = mem.read_u64(x1.wrapping_add(16)).unwrap_or(0);
@@ -4186,20 +3748,7 @@ impl<'a> Hle<'a> {
             }
             Kind::ClassReplaceMethod => {
                 let sel = self.objc.sel_name(mem, x1);
-                let old = self.objc.classes.get_mut(&x0).and_then(|c| c.methods.insert(sel.clone(), x2));
-                if x2 == 0 {
-                    // Swizzling: the original implementation (x2) is a system
-                    // one we do not have. The selector that just received the
-                    // old implementation of `sel` is the system selector.
-                    if let Some(prev) = old {
-                        let orig = self.objc.classes.get(&x0).and_then(|c| {
-                            c.methods.iter().find(|(s, i)| **i == prev && **s != sel).map(|(s, _)| s.clone())
-                        });
-                        if let Some(orig_sel) = orig {
-                            self.objc.sys_alias.insert((x0, sel.clone()), orig_sel);
-                        }
-                    }
-                }
+                let old = self.objc.classes.get_mut(&x0).and_then(|c| c.methods.insert(sel, x2));
                 cpu.set_reg(0, old.unwrap_or(0));
             }
             Kind::ObjcGetProperty => {
@@ -4298,263 +3847,6 @@ impl<'a> Hle<'a> {
                 let h = if x0 == 0 { self.image_base } else { 0 };
                 cpu.set_reg(0, h);
             }
-            Kind::CgRect => {
-                // A CGRect arrives in d0..d3: x, y, width, height.
-                let (x, y, w, h) = (cpu.f64(0), cpu.f64(1), cpu.f64(2), cpu.f64(3));
-                let r = match name.as_str() {
-                    "_CGRectGetMinX" => x,
-                    "_CGRectGetMinY" => y,
-                    "_CGRectGetMaxX" => x + w,
-                    "_CGRectGetMaxY" => y + h,
-                    "_CGRectGetMidX" => x + w / 2.0,
-                    "_CGRectGetMidY" => y + h / 2.0,
-                    "_CGRectGetWidth" => w,
-                    "_CGRectGetHeight" => h,
-                    _ => 0.0,
-                };
-                cpu.set_f64(0, r);
-            }
-            Kind::Strstr => {
-                let hay = mem.read_c_bytes(x0, 1 << 24).unwrap_or_default();
-                let needle = mem.read_c_bytes(x1, 1 << 20).unwrap_or_default();
-                let found = if needle.is_empty() {
-                    Some(0)
-                } else {
-                    hay.windows(needle.len()).position(|w| w == needle.as_slice())
-                };
-                cpu.set_reg(0, found.map_or(0, |i| x0 + i as u64));
-            }
-            Kind::MemsetPattern16 => {
-                // memset_pattern16(dst, pattern[16], len)
-                let pat = mem.read_bytes(x1, 16).map(|b| b.to_vec()).unwrap_or_default();
-                if pat.len() == 16 {
-                    let n = x2.min(1 << 28) as usize;
-                    let out: Vec<u8> = (0..n).map(|i| pat[i % 16]).collect();
-                    mem.write_slice(x0, &out);
-                }
-            }
-            Kind::Stdio => {
-                let n = name.clone();
-                self.stdio_call(cpu, mem, &n);
-            }
-            Kind::Strcasecmp => {
-                let limit = if name == "_strncasecmp" { x2 as usize } else { 1 << 24 };
-                let a = mem.read_c_bytes(x0, limit).unwrap_or_default().to_ascii_lowercase();
-                let b = mem.read_c_bytes(x1, limit).unwrap_or_default().to_ascii_lowercase();
-                let r: i64 = match a.cmp(&b) {
-                    std::cmp::Ordering::Less => -1,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
-                };
-                cpu.set_reg(0, r as u64);
-            }
-            Kind::MathF64 => {
-                let (a, b) = (cpu.f64(0), cpu.f64(1));
-                let r = match name.as_str() {
-                    "_pow" => a.powf(b),
-                    "_sin" => a.sin(),
-                    "_cos" => a.cos(),
-                    "_tan" => a.tan(),
-                    "_atan" => a.atan(),
-                    "_atan2" => a.atan2(b),
-                    "_sqrt" => a.sqrt(),
-                    "_exp" => a.exp(),
-                    "_log" => a.ln(),
-                    "_log10" => a.log10(),
-                    "_floor" => a.floor(),
-                    "_ceil" => a.ceil(),
-                    "_fmod" => a % b,
-                    "_asin" => a.asin(),
-                    "_acos" => a.acos(),
-                    _ => 0.0,
-                };
-                cpu.set_f64(0, r);
-            }
-            Kind::MathF32 => {
-                let (a, b) = (cpu.f32(0), cpu.f32(1));
-                let r = match name.as_str() {
-                    "_powf" => a.powf(b),
-                    "_sinf" => a.sin(),
-                    "_cosf" => a.cos(),
-                    "_tanf" => a.tan(),
-                    "_atanf" => a.atan(),
-                    "_atan2f" => a.atan2(b),
-                    "_sqrtf" => a.sqrt(),
-                    "_expf" => a.exp(),
-                    "_logf" => a.ln(),
-                    "_floorf" => a.floor(),
-                    "_ceilf" => a.ceil(),
-                    "_fmodf" => a % b,
-                    "_asinf" => a.asin(),
-                    "_acosf" => a.acos(),
-                    _ => 0.0,
-                };
-                cpu.set_f32(0, r);
-            }
-            Kind::Printf => {
-                // The app's own diagnostics (assertions, debug output) show up in our log.
-                let fmt = Objc::cstr(mem, x0).unwrap_or_default();
-                let text = self.ns_format(mem, &fmt, cpu.sp());
-                self.log_once(format!("printf: {}", text.trim_end()));
-                cpu.set_reg(0, text.len() as u64);
-            }
-            Kind::Puts => {
-                let text = Objc::cstr(mem, x0).unwrap_or_default();
-                self.log_once(format!("puts: {text}"));
-                cpu.set_reg(0, 1);
-            }
-            Kind::StdStringInit => {
-                // basic_string::__init(const char *s, size_t n)
-                let bytes = mem.read_bytes(x1, x2.min(1 << 24) as usize).map(|b| b.to_vec()).unwrap_or_default();
-                self.std_string_write(mem, x0, &bytes);
-            }
-            Kind::StdStringAssign => {
-                let bytes = mem.read_c_bytes(x1, 1 << 24).unwrap_or_default();
-                self.std_string_write(mem, x0, &bytes);
-                cpu.set_reg(0, x0);
-            }
-            Kind::StdStringAssignChar => {
-                self.std_string_write(mem, x0, &[x1 as u8]);
-                cpu.set_reg(0, x0);
-            }
-            Kind::StdStringCopy => {
-                let bytes = self.std_string_read(mem, x1);
-                self.std_string_write(mem, x0, &bytes);
-                cpu.set_reg(0, x0);
-            }
-            Kind::StdStringCompare => {
-                let a = self.std_string_read(mem, x0);
-                let b = mem.read_c_bytes(x1, 1 << 24).unwrap_or_default();
-                let r: i64 = match a.cmp(&b) {
-                    std::cmp::Ordering::Less => -1,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
-                };
-                cpu.set_reg(0, r as u64);
-            }
-            Kind::NsTemporaryDirectory => {
-                let s = format!("{SANDBOX}/tmp/");
-                let o = self.new_string(mem, &s);
-                cpu.set_reg(0, o);
-            }
-            Kind::Snprintf => {
-                // snprintf(buf, size, fmt, ...): the variadic arguments are on the stack.
-                let fmt = Objc::cstr(mem, x2).unwrap_or_default();
-                let text = self.ns_format(mem, &fmt, cpu.sp());
-                let bytes = text.as_bytes();
-                if x0 != 0 && x1 > 0 {
-                    let n = bytes.len().min(x1 as usize - 1);
-                    let mut out = bytes[..n].to_vec();
-                    out.push(0);
-                    mem.write_slice(x0, &out);
-                }
-                cpu.set_reg(0, bytes.len() as u64);
-            }
-            Kind::Strnlen => {
-                let n = mem.read_c_bytes(x0, x1.min(1 << 24) as usize).map_or(0, |b| b.len());
-                cpu.set_reg(0, n as u64);
-            }
-            Kind::CfStringCreate => {
-                // CFStringCreateWithCString(allocator, cstr, encoding)
-                let text = Objc::cstr(mem, x1).unwrap_or_default();
-                let o = self.new_string(mem, &text);
-                cpu.set_reg(0, o);
-            }
-            Kind::CfDictionaryCreate => {
-                // CFDictionaryCreate(allocator, keys[], values[], count, ...)
-                let d = self.new_obj(mem, "NSDictionary", Obj::Dict(Vec::new()));
-                for i in 0..cpu.reg(3).min(4096) {
-                    let key = mem.read_u64(x1.wrapping_add(i * 8)).unwrap_or(0);
-                    let val = mem.read_u64(x2.wrapping_add(i * 8)).unwrap_or(0);
-                    if key != 0 {
-                        self.dict_set(mem, d, key, val);
-                    }
-                }
-                cpu.set_reg(0, d);
-            }
-            Kind::Socketpair => {
-                // socketpair(domain, type, protocol, int sv[2]): two made-up descriptors.
-                let mut b = [0u8; 8];
-                b[..4].copy_from_slice(&3u32.to_le_bytes());
-                b[4..].copy_from_slice(&4u32.to_le_bytes());
-                mem.write_slice(cpu.reg(3), &b);
-                cpu.set_reg(0, 0);
-            }
-            Kind::ObjcStoreWeak => {
-                // id objc_storeWeak(id *location, id obj): no zeroing weak table.
-                mem.write_u64(x0, x1);
-                cpu.set_reg(0, x1);
-            }
-            Kind::Vsnprintf => {
-                // vsnprintf(buf, size, fmt, va_list): on Apple arm64 a va_list is a
-                // pointer to 8-byte argument slots, like our stack arguments.
-                let fmt = Objc::cstr(mem, x2).unwrap_or_default();
-                let text = self.ns_format(mem, &fmt, cpu.reg(3));
-                let bytes = text.as_bytes();
-                if x0 != 0 && x1 > 0 {
-                    let n = bytes.len().min(x1 as usize - 1);
-                    let mut out = bytes[..n].to_vec();
-                    out.push(0);
-                    mem.write_slice(x0, &out);
-                }
-                cpu.set_reg(0, bytes.len() as u64);
-            }
-            Kind::SecItemNotFound => {
-                // errSecItemNotFound: there is no keychain.
-                cpu.set_reg(0, (-25300i64) as u64);
-            }
-            Kind::Dlsym => {
-                // dlsym(handle, name): give out the stub of an imported symbol
-                // of that name. Any other symbol gets its own address (a
-                // zeroed heap block for data, a no-op stub for functions), so
-                // the app's "symbol not found" checks do not fire and two
-                // different names never share one address. Names are logged.
-                let sym = Objc::cstr(mem, x1).unwrap_or_default();
-                if self.seen_logs.insert("dlsym-code-dump".to_string()) {
-                    // The code around the first dlsym call site, to see what
-                    // the app does with the result.
-                    let start = lr.wrapping_sub(0x80) & !3;
-                    if let Some(bytes) = mem.read_bytes(start, 0x120).map(|b| b.to_vec()) {
-                        for (i, row) in bytes.chunks(16).enumerate() {
-                            let words: Vec<String> = row
-                                .chunks(4)
-                                .map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
-                                .collect();
-                            log!("[a64] code {:#x}: {}", start + i as u64 * 16, words.join(" "));
-                        }
-                    }
-                }
-                let key = format!("dlsym:{sym}");
-                let want = format!("_{sym}");
-                let stub_of = |i: usize| STUB_BASE + i as u64 * 8;
-                let (addr, how) = if let Some(&a) = self.singletons.get(&key) {
-                    (a, "again")
-                } else if let Some(i) = self.names.iter().position(|n| *n == want) {
-                    let a = stub_of(i);
-                    self.singletons.insert(key, a);
-                    (a, "imported symbol")
-                } else if sym.contains("vtable") || sym.starts_with("OBJC_") {
-                    let a = self.alloc(64);
-                    self.singletons.insert(key, a);
-                    (a, "not imported: zeroed data block")
-                } else {
-                    let n = self.singletons.keys().filter(|k| k.starts_with("dlsym:")).count();
-                    let zeros: Vec<usize> = self
-                        .kinds
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, k)| **k == Kind::ReturnZero)
-                        .map(|(i, _)| i)
-                        .collect();
-                    let a = if zeros.is_empty() { 0 } else { stub_of(zeros[n % zeros.len()]) };
-                    self.singletons.insert(key, a);
-                    (a, "not imported: no-op stub")
-                };
-                if how != "again" {
-                    log!("[a64] dlsym({sym:?}) -> {addr:#x} ({how})");
-                }
-                cpu.set_reg(0, addr);
-            }
             Kind::Gl => {
                 let n = name.clone();
                 self.gl_call(cpu, mem, &n);
@@ -4592,9 +3884,6 @@ struct Machine<'a> {
 impl<'a> Machine<'a> {
     /// Call guest function `pc` from the top level and run until it returns.
     fn call(&mut self, pc: u64, args: &[u64], what: &str) -> CallEnd {
-        // The loop watchdog counts per top-level call. Without this reset one
-        // runaway initializer made every later initializer and main() fail.
-        self.hle.calls = 0;
         self.run_guest(pc, args, STACK_TOP - 0x800, what)
     }
 
@@ -4654,9 +3943,12 @@ impl<'a> Machine<'a> {
                     }
                 }
                 StopReason::MemoryAbort { addr } => {
+                    let pc = self.cpu.pc();
+                    let fetch = addr.wrapping_add(4) == pc || addr == pc;
                     return CallEnd::Stopped(format!(
-                        "{what}: memory abort, address {addr:#x}, at {}",
-                        self.describe(self.cpu.pc())
+                        "{what}: memory abort, address {addr:#x}{}, at {}",
+                        if fetch { " (the code jumped to an address that holds no code)" } else { "" },
+                        self.describe(pc)
                     ));
                 }
                 StopReason::UndefinedInstruction { pc } => {
@@ -4728,7 +4020,7 @@ impl<'a> Machine<'a> {
         let Some(cls) = self.hle.objc.class_of(&self.mem, obj) else {
             return CallEnd::Stopped(format!("{obj:#x} is not an Objective-C object"));
         };
-        let Some(imp) = self.hle.objc.find(cls, sel) else {
+        let Some(imp) = self.hle.objc.find(cls, sel).filter(|&i| i != 0) else {
             return CallEnd::Returned(obj);
         };
         let sel_ptr = self.hle.objc.intern_sel(&mut self.mem, &mut self.hle.heap, sel);
@@ -4928,29 +4220,10 @@ impl<'a> Machine<'a> {
     }
 
     /// Short version of `dump_state`, for failures we then carry on from.
-    /// Hex dump of the instructions around `around` (to decode a crash site).
-    fn dump_code(&self, around: u64) {
-        let start = around.wrapping_sub(0x40) & !3;
-        if let Some(bytes) = self.mem.read_bytes(start, 0x80) {
-            for (i, row) in bytes.chunks(16).enumerate() {
-                let words: Vec<String> = row
-                    .chunks(4)
-                    .map(|w| format!("{:08x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
-                    .collect();
-                log!("[a64]   code {:#x}: {}", start + i as u64 * 16, words.join(" "));
-            }
-        }
-    }
-
     fn brief_state(&self) {
         log!("[a64]   pc = {}", self.describe(self.cpu.pc()));
         log!("[a64]   lr = {}", self.describe(self.cpu.lr()));
-        self.dump_code(self.cpu.lr());
-        if self.cpu.pc() != self.cpu.lr() {
-            log!("[a64]   code around pc:");
-            self.dump_code(self.cpu.pc());
-        }
-        let skip = self.hle.recent.len().saturating_sub(24);
+        let skip = self.hle.recent.len().saturating_sub(12);
         for c in self.hle.recent.iter().skip(skip) {
             log!("[a64]   recent: {c}");
         }
@@ -5004,6 +4277,8 @@ pub fn run(
     let exe_path = bundle.executable_path();
     let name = exe_path.file_name().unwrap_or("executable").to_string();
     echo!("[a64] === experimental 64-bit probe: {name} ===");
+    // The game is landscape-only.
+    window.rotate_device(crate::window::DeviceOrientation::LandscapeLeft);
 
     let macho = MachO64::load_from_bytes(exe, name.clone())?;
     echo!(
@@ -5028,11 +4303,6 @@ pub fn run(
             names.push(b.symbol.clone());
         }
     }
-    // The app wraps __cxa_throw and finds the real one with dlsym, so the table
-    // always has a stub for it (a throw ends the running guest call).
-    if !names.iter().any(|n| n.as_str() == "___cxa_throw") {
-        names.push("___cxa_throw".to_string());
-    }
     if names.len() >= TRAP_SVC as usize {
         return Err("too many imported symbols for the stub table".into());
     }
@@ -5055,6 +4325,7 @@ pub fn run(
             Region { base: STACK_BASE, data: vec![0; STACK_SIZE as usize] },
             Region { base: HEAP_BASE, data: vec![0; HEAP_SIZE as usize] },
             Region { base: STUB_BASE, data: stub_code },
+            Region { base: DYN_STUB_BASE, data: vec![0; DYN_STUB_COUNT as usize * 8] },
         ],
     };
 
@@ -5076,7 +4347,6 @@ pub fn run(
         exe_name: name.clone(),
         exe_path_ptr: 0,
         seen_logs: HashSet::new(),
-        info_plist: bundle.info_plist_strings().into_iter().collect(),
         fs,
         window,
         options,
@@ -5086,11 +4356,9 @@ pub fn run(
         gl_err_logged: 0,
         gl_strings: HashMap::new(),
         unpack_align: 4,
+        dyn_imps: Vec::new(),
         bundle_guest: bundle.bundle_path().as_str().to_string(),
         overlay: HashMap::new(),
-        cfiles: HashMap::new(),
-        cfds: HashMap::new(),
-        next_fd: 100,
         props: HashMap::new(),
         visible_windows: Vec::new(),
         vtime: 0,
