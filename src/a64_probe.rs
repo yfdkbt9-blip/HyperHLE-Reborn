@@ -211,6 +211,11 @@ enum Kind {
     ObjcCopyStruct,
     DyldImageHeader,
     Gl,
+    Printf,
+    Math,
+    SecNotFound,
+    StoreWeak,
+    LoadWeak,
     /// Not implemented: logs the first call and returns 0.
     Unknown,
 }
@@ -307,6 +312,18 @@ fn classify(name: &str) -> Kind {
         | "_dispatch_retain" => Kind::ReturnZero,
         "_objc_copyStruct" => Kind::ObjcCopyStruct,
         "__dyld_get_image_header" => Kind::DyldImageHeader,
+        "_snprintf" | "_vsnprintf" | "_sprintf" | "_vsprintf" | "_printf" | "_vprintf" | "_fprintf"
+        | "_vfprintf" => Kind::Printf,
+        "_sin" | "_cos" | "_tan" | "_asin" | "_acos" | "_atan" | "_atan2" | "_sqrt" | "_pow" | "_exp"
+        | "_log" | "_log10" | "_log2" | "_fabs" | "_floor" | "_ceil" | "_fmod" | "_round" | "_trunc"
+        | "_sinf" | "_cosf" | "_tanf" | "_asinf" | "_acosf" | "_atanf" | "_atan2f" | "_sqrtf" | "_powf"
+        | "_expf" | "_logf" | "_log10f" | "_log2f" | "_fabsf" | "_floorf" | "_ceilf" | "_fmodf"
+        | "_roundf" | "_truncf" => Kind::Math,
+        "_SecItemCopyMatching" => Kind::SecNotFound,
+        "_SecItemAdd" | "_SecItemUpdate" | "_SecItemDelete" | "_objc_destroyWeak" => Kind::ReturnZero,
+        "_objc_storeWeak" | "_objc_initWeak" => Kind::StoreWeak,
+        "_objc_loadWeak" | "_objc_loadWeakRetained" => Kind::LoadWeak,
+        "_objc_retainBlock" => Kind::BlockCopy,
         "_objc_msgSend" => Kind::ObjcMsgSend,
         "_objc_msgSendSuper2" => Kind::ObjcMsgSendSuper2,
         "_objc_retain"
@@ -942,6 +959,9 @@ struct Hle<'a> {
     unpack_align: i32,
     /// Selector names of the run-time IMP stubs, by index.
     dyn_imps: Vec<String>,
+    /// The app's Info.plist.
+    info_plist: Option<plist::dictionary::Dictionary>,
+    uuid_counter: u64,
     /// Real guest path of the app bundle in the emulated file system.
     bundle_guest: String,
     /// Files the app wrote this session.
@@ -1021,6 +1041,16 @@ impl<'a> Hle<'a> {
             return Flow::Continue;
         };
         let recv_is_class = self.objc.classes.get(&recv).map_or(false, |c| !c.is_meta);
+        // For the "last calls" list in the log: say which message this was.
+        if let Some(last) = self.recent.back_mut() {
+            let (is_meta, cname) = self
+                .objc
+                .classes
+                .get(&cls)
+                .map(|c| (c.is_meta, c.name.as_str()))
+                .unwrap_or((false, "?"));
+            *last = format!("objc_msgSend {}[{} {}]  (called from {lr:#x})", if is_meta { '+' } else { '-' }, cname, sel);
+        }
         // First message to a class: run +initialize (superclass first), then
         // send this message again.
         if start.is_none() && recv_is_class && !self.objc.classes[&recv].initialized {
@@ -2238,22 +2268,32 @@ impl<'a> Hle<'a> {
                 ret!(o)
             }
             ("NSBundle", false, "infoDictionary") => {
-                let o = self.singleton(mem, "InfoDictionary", "NSDictionary", Obj::Dict(Vec::new()));
+                if let Some(p) = self.singletons.get("InfoDictionary") {
+                    ret!(*p)
+                }
+                let v = self.info_plist.clone().map(plist::Value::Dictionary);
+                let o = match v {
+                    Some(v) => self.plist_to_obj(mem, &v),
+                    None => self.new_obj(mem, "NSDictionary", Obj::Dict(Vec::new())),
+                };
+                self.singletons.insert("InfoDictionary".to_string(), o);
                 ret!(o)
             }
             ("NSBundle", false, "objectForInfoDictionaryKey:") => {
                 let key = self.str_of(mem, a2).unwrap_or_default();
-                let v = match key.as_str() {
-                    "CFBundleIdentifier" => self.bundle_id.clone(),
-                    "CFBundleName" | "CFBundleDisplayName" | "CFBundleExecutable" => self.exe_name.clone(),
-                    _ => String::new(),
-                };
-                if v.is_empty() {
-                    ret!(0)
+                let v = self.info_plist.as_ref().and_then(|d| d.get(key.as_str())).cloned();
+                match v {
+                    Some(v) => {
+                        let o = self.plist_to_obj(mem, &v);
+                        ret!(o)
+                    }
+                    None => {
+                        self.log_once(format!("Info.plist has no key {key}"));
+                        ret!(0)
+                    }
                 }
-                let o = self.new_string(mem, &v);
-                ret!(o)
             }
+            ("NSBundle", false, "localizedStringForKey:value:table:") => ret!(if a3 != 0 { a3 } else { a2 }),
 
             // ----- NSFileManager -----
             ("NSFileManager", true, "defaultManager") => {
@@ -2466,6 +2506,122 @@ impl<'a> Hle<'a> {
             }
             ("NSURL", false, "setResourceValue:forKey:error:") => ret!(1),
             ("NSURL", false, "getResourceValue:forKey:error:") => ret!(0),
+
+            // ----- more collections, errors, UUIDs -----
+            ("NSArray", false, "initWithObjects:") => {
+                let mut items = Vec::new();
+                let mut o = a2;
+                let mut slot = 0u64;
+                while o != 0 && slot < 4000 {
+                    items.push(o);
+                    o = mem.read_u64(sp.wrapping_add(slot * 8)).unwrap_or(0);
+                    slot += 1;
+                }
+                self.objs.insert(recv, Obj::Array(items));
+                ret!(recv)
+            }
+            ("NSArray", false, "initWithArray:") => {
+                let items = match self.objs.get(&a2) {
+                    Some(Obj::Array(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                self.objs.insert(recv, Obj::Array(items));
+                ret!(recv)
+            }
+            ("NSDictionary", false, "initWithObjects:forKeys:") => {
+                let objs = match self.objs.get(&a2) {
+                    Some(Obj::Array(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                let keys = match self.objs.get(&a3) {
+                    Some(Obj::Array(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                self.objs.insert(recv, Obj::Dict(Vec::new()));
+                for (o, k) in objs.into_iter().zip(keys) {
+                    self.dict_set(mem, recv, k, o);
+                }
+                ret!(recv)
+            }
+            ("NSDictionary", false, "initWithObjectsAndKeys:") => {
+                let mut pairs = Vec::new();
+                let (mut obj, mut slot) = (a2, 0u64);
+                while obj != 0 && slot < 4000 {
+                    let key = mem.read_u64(sp.wrapping_add(slot * 8)).unwrap_or(0);
+                    if key == 0 {
+                        break;
+                    }
+                    pairs.push((key, obj));
+                    obj = mem.read_u64(sp.wrapping_add((slot + 1) * 8)).unwrap_or(0);
+                    slot += 2;
+                }
+                self.objs.insert(recv, Obj::Dict(Vec::new()));
+                for (k, v) in pairs {
+                    self.dict_set(mem, recv, k, v);
+                }
+                ret!(recv)
+            }
+            ("NSDictionary", false, "initWithDictionary:") => {
+                let pairs = match self.objs.get(&a2) {
+                    Some(Obj::Dict(v)) => v.clone(),
+                    _ => Vec::new(),
+                };
+                self.objs.insert(recv, Obj::Dict(pairs));
+                ret!(recv)
+            }
+            ("NSError", true, "errorWithDomain:code:userInfo:") => {
+                let e = self.new_obj(mem, "NSError", Obj::Plain);
+                self.set_prop(e, "domain", a2);
+                self.set_prop(e, "code", a3);
+                self.set_prop(e, "userInfo", a4);
+                ret!(e)
+            }
+            ("NSError", false, "initWithDomain:code:userInfo:") => {
+                self.set_prop(recv, "domain", a2);
+                self.set_prop(recv, "code", a3);
+                self.set_prop(recv, "userInfo", a4);
+                ret!(recv)
+            }
+            ("NSError", false, "domain") | ("NSError", false, "code") | ("NSError", false, "userInfo") => {
+                let v = self.prop(recv, sel);
+                ret!(v)
+            }
+            ("NSError", false, "localizedDescription") => {
+                let dom = self.str_of(mem, self.prop(recv, "domain")).unwrap_or_default();
+                let text = format!("The operation couldn't be completed. ({dom} error {}.)", self.prop(recv, "code") as i64);
+                let o = self.new_string(mem, &text);
+                ret!(o)
+            }
+            ("NSUUID", true, "UUID") => {
+                let u = self.gen_uuid();
+                let o = self.new_obj(mem, "NSUUID", Obj::Str(u));
+                ret!(o)
+            }
+            ("NSUUID", false, "init") => {
+                let u = self.gen_uuid();
+                self.objs.insert(recv, Obj::Str(u));
+                ret!(recv)
+            }
+            ("NSUUID", false, "UUIDString") => {
+                let u = self.str_of(mem, recv).unwrap_or_default();
+                let o = self.new_string(mem, &u);
+                ret!(o)
+            }
+            ("NSCharacterSet", true, "characterSetWithCharactersInString:") => {
+                let chars = self.str_of(mem, a2).unwrap_or_default();
+                let o = self.new_obj(mem, "NSCharacterSet", Obj::Str(chars));
+                ret!(o)
+            }
+            ("UIApplication", false, "windows") => {
+                let w = self.prop(recv, "keyWindow");
+                let items = if w != 0 { vec![w] } else { Vec::new() };
+                let o = self.new_obj(mem, "NSArray", Obj::Array(items));
+                ret!(o)
+            }
+            ("UIWindow", false, "screen") => {
+                let o = self.singleton(mem, "UIScreen", "UIScreen", Obj::Plain);
+                ret!(o)
+            }
 
             // ----- NSData -----
             ("NSData", true, "data") => {
@@ -3257,6 +3413,49 @@ impl<'a> Hle<'a> {
         Flow::Continue
     }
 
+    /// Make guest Foundation objects out of a property-list value.
+    fn plist_to_obj(&mut self, mem: &mut Mem64, v: &plist::Value) -> u64 {
+        match v {
+            plist::Value::String(s) => self.new_string(mem, s),
+            plist::Value::Boolean(b) => self.new_obj(mem, "NSNumber", Obj::Num(Num::from_bool(*b))),
+            plist::Value::Integer(i) => {
+                let n = i.as_signed().unwrap_or(0);
+                self.new_obj(mem, "NSNumber", Obj::Num(Num::int(n)))
+            }
+            plist::Value::Real(f) => self.new_obj(mem, "NSNumber", Obj::Num(Num::dbl(*f))),
+            plist::Value::Array(a) => {
+                let items: Vec<u64> = a.iter().map(|x| self.plist_to_obj(mem, x)).collect();
+                self.new_obj(mem, "NSArray", Obj::Array(items))
+            }
+            plist::Value::Dictionary(d) => {
+                let obj = self.new_obj(mem, "NSDictionary", Obj::Dict(Vec::new()));
+                for (k, val) in d.iter() {
+                    let ko = self.new_string(mem, k);
+                    let vo = self.plist_to_obj(mem, val);
+                    self.dict_set(mem, obj, ko, vo);
+                }
+                obj
+            }
+            plist::Value::Data(b) => self.new_obj(mem, "NSData", Obj::Data(b.clone())),
+            _ => 0,
+        }
+    }
+
+    /// A made-up but well-formed UUID string.
+    fn gen_uuid(&mut self) -> String {
+        self.uuid_counter += 1;
+        let a = fnv_hash(&format!("uuid-a-{}", self.uuid_counter));
+        let b = fnv_hash(&format!("uuid-b-{}", self.uuid_counter));
+        format!(
+            "{:08X}-{:04X}-4{:03X}-8{:03X}-{:012X}",
+            (a >> 32) as u32,
+            (a >> 16) as u16,
+            (a & 0xfff) as u16,
+            (b >> 52) as u16,
+            b & 0xffff_ffff_ffff
+        )
+    }
+
     // ----- files -----
 
     /// Our fake guest-visible path -> a path in the emulated file system.
@@ -3504,7 +3703,7 @@ impl<'a> Hle<'a> {
             }
             Kind::Strlen => match mem.read_c_bytes(x0, 1 << 24) {
                 Some(s) => cpu.set_reg(0, s.len() as u64),
-                None => return Flow::Done(format!("strlen({x0:#x}) touched unmapped memory")),
+                None => return Flow::Done(format!("strlen({x0:#x}) touched unmapped memory (called from {lr:#x})")),
             },
             Kind::Strcmp | Kind::Strncmp => {
                 let limit = if kind == Kind::Strncmp { x2 as usize } else { 1 << 24 };
@@ -3846,6 +4045,84 @@ impl<'a> Hle<'a> {
             Kind::DyldImageHeader => {
                 let h = if x0 == 0 { self.image_base } else { 0 };
                 cpu.set_reg(0, h);
+            }
+            Kind::Printf => {
+                let n = name.clone();
+                let f = n.trim_start_matches('_');
+                let sp = cpu.sp();
+                let x3 = cpu.reg(3);
+                // (output buffer, its size, format string, where the arguments are)
+                let (buf, size, fmt_ptr, args) = match f {
+                    "snprintf" => (x0, x1, x2, sp),
+                    "vsnprintf" => (x0, x1, x2, x3),
+                    "sprintf" => (x0, u64::MAX, x1, sp),
+                    "vsprintf" => (x0, u64::MAX, x1, x2),
+                    "printf" => (0, 0, x0, sp),
+                    "vprintf" => (0, 0, x0, x1),
+                    "fprintf" => (0, 0, x1, sp),
+                    _ => (0, 0, x2, x3), // vfprintf: stream, format, va_list
+                };
+                let fmt = Objc::cstr(mem, fmt_ptr).unwrap_or_default();
+                let text = self.ns_format(mem, &fmt, args);
+                if buf != 0 {
+                    let bytes = text.as_bytes();
+                    let cap = if size == u64::MAX { bytes.len() + 1 } else { size as usize };
+                    if cap > 0 {
+                        let k = bytes.len().min(cap - 1);
+                        let mut out = bytes[..k].to_vec();
+                        out.push(0);
+                        mem.write_slice(buf, &out);
+                    }
+                } else {
+                    self.log_once(format!("app printed: {}", text.trim_end()));
+                }
+                cpu.set_reg(0, text.len() as u64);
+            }
+            Kind::Math => {
+                let n = name.trim_start_matches('_').to_string();
+                let float = n.ends_with('f');
+                let base = if float { n[..n.len() - 1].to_string() } else { n.clone() };
+                let (a, b) = if float {
+                    (cpu.f32(0) as f64, cpu.f32(1) as f64)
+                } else {
+                    (cpu.f64(0), cpu.f64(1))
+                };
+                let r = match base.as_str() {
+                    "sin" => a.sin(),
+                    "cos" => a.cos(),
+                    "tan" => a.tan(),
+                    "asin" => a.asin(),
+                    "acos" => a.acos(),
+                    "atan" => a.atan(),
+                    "atan2" => a.atan2(b),
+                    "sqrt" => a.sqrt(),
+                    "pow" => a.powf(b),
+                    "exp" => a.exp(),
+                    "log" => a.ln(),
+                    "log10" => a.log10(),
+                    "log2" => a.log2(),
+                    "fabs" => a.abs(),
+                    "floor" => a.floor(),
+                    "ceil" => a.ceil(),
+                    "fmod" => a % b,
+                    "round" => a.round(),
+                    "trunc" => a.trunc(),
+                    _ => 0.0,
+                };
+                if float {
+                    cpu.set_f32(0, r as f32);
+                } else {
+                    cpu.set_f64(0, r);
+                }
+            }
+            Kind::SecNotFound => cpu.set_reg(0, (-25300i64) as u64),
+            Kind::StoreWeak => {
+                mem.write_u64(x0, x1);
+                cpu.set_reg(0, x1);
+            }
+            Kind::LoadWeak => {
+                let v = mem.read_u64(x0).unwrap_or(0);
+                cpu.set_reg(0, v);
             }
             Kind::Gl => {
                 let n = name.clone();
@@ -4357,6 +4634,18 @@ pub fn run(
         gl_strings: HashMap::new(),
         unpack_align: 4,
         dyn_imps: Vec::new(),
+        info_plist: fs
+            .read(GuestPathBuf::from(format!(
+                "{}/Info.plist",
+                bundle.bundle_path().as_str().trim_end_matches('/')
+            )))
+            .ok()
+            .and_then(|b| plist::Value::from_reader(std::io::Cursor::new(b)).ok())
+            .and_then(|v| match v {
+                plist::Value::Dictionary(d) => Some(d),
+                _ => None,
+            }),
+        uuid_counter: 0,
         bundle_guest: bundle.bundle_path().as_str().to_string(),
         overlay: HashMap::new(),
         props: HashMap::new(),
